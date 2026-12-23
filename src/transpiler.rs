@@ -116,18 +116,7 @@ pub fn transpile_extension(
     specifier: &ModuleSpecifier,
     code: &str,
 ) -> Result<(FastString, Option<Cow<'static, [u8]>>), JsErrorBox> {
-    transpile_extension_with_options(specifier, code, &TranspileOptions::default())
-}
-
-///
-/// Transpile an extension with configurable options
-#[allow(clippy::type_complexity)]
-pub fn transpile_extension_with_options(
-    specifier: &ModuleSpecifier,
-    code: &str,
-    options: &TranspileOptions,
-) -> Result<(FastString, Option<Cow<'static, [u8]>>), JsErrorBox> {
-    let (code, source_map) = transpile_with_options(specifier, code, options).map_err(JsErrorBox::from_err)?;
+    let (code, source_map) = transpile(specifier, code).map_err(JsErrorBox::from_err)?;
     let code = FastString::from(code);
     Ok((code, source_map))
 }
@@ -136,3 +125,20 @@ pub type ExtensionTranspiler = Rc<
     dyn Fn(FastString, FastString) -> Result<(FastString, Option<Cow<'static, [u8]>>), JsErrorBox>,
 >;
 pub type ExtensionTranspilation = (FastString, Option<Cow<'static, [u8]>>);
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn a_debugger_gets_the_typescript_source_inside_the_script() {
+        let specifier = ModuleSpecifier::parse("file:///a.ts").unwrap();
+        let options = TranspileOptions {
+            inline_source_maps: true,
+        };
+        let (code, _) = transpile_with_options(&specifier, "let a: number = 1;", &options).unwrap();
+        assert!(code.contains("sourceMappingURL=data:application/json"), "{code}");
+        let (code, map) = transpile(&specifier, "let a: number = 1;").unwrap();
+        assert!(!code.contains("sourceMappingURL") && map.is_some(), "{code}");
+    }
+}

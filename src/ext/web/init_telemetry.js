@@ -1,4 +1,5 @@
-import * as telemetry from "ext:deno_telemetry/telemetry.ts";
-import * as util from "ext:deno_telemetry/util.ts";
+import { core } from "ext:core/mod.js";
+const telemetry = core.loadExtScript("ext:deno_telemetry/telemetry.ts");
+const util = core.loadExtScript("ext:deno_telemetry/util.ts");
 
-globalThis.Deno.telemetry = telemetry.telemetry;
+globalThis.Deno.telemetry = telemetry.telemetry;

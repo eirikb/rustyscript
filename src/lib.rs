@@ -342,10 +342,6 @@ pub mod extensions {
     #[cfg_attr(docsrs, doc(cfg(feature = "cache")))]
     pub use deno_cache;
 
-    #[cfg(feature = "console")]
-    #[cfg_attr(docsrs, doc(cfg(feature = "console")))]
-    pub use deno_console;
-
     #[cfg(feature = "cron")]
     #[cfg_attr(docsrs, doc(cfg(feature = "cron")))]
     pub use deno_cron;
@@ -374,10 +370,6 @@ pub mod extensions {
     #[cfg_attr(docsrs, doc(cfg(feature = "kv")))]
     pub use deno_kv;
 
-    #[cfg(feature = "url")]
-    #[cfg_attr(docsrs, doc(cfg(feature = "url")))]
-    pub use deno_url;
-
     #[cfg(feature = "webgpu")]
     #[cfg_attr(docsrs, doc(cfg(feature = "webgpu")))]
     pub use deno_webgpu;
@@ -393,6 +385,10 @@ pub mod extensions {
     #[cfg(feature = "web")]
     #[cfg_attr(docsrs, doc(cfg(feature = "webstorage")))]
     pub use deno_tls;
+
+    #[cfg(feature = "web")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "web")))]
+    pub use deno_permissions;
 }
 
 #[cfg(feature = "kv")]
@@ -410,8 +406,9 @@ pub use ext::node::resolvers::RustyResolver;
 #[cfg(feature = "web")]
 #[cfg_attr(docsrs, doc(cfg(feature = "web")))]
 pub use ext::web::{
-    AllowlistWebPermissions, CheckedPath, DefaultWebPermissions, PermissionCheckError,
-    PermissionDeniedError, SystemsPermissionKind, WebOptions, WebPermissions,
+    to_permissions_options, AllowlistWebPermissions, CheckedPath, DefaultWebPermissions,
+    permissions_container, PermissionCheckError, PermissionDeniedError, PermissionsOptions, SystemsPermissionKind,
+    WebOptions, WebPermissions,
 };
 pub use ext::ExtensionOptions;
 
@@ -425,9 +422,15 @@ pub use module_wrapper::ModuleWrapper;
 pub use runtime::{Runtime, RuntimeOptions, Undefined};
 pub use utilities::{evaluate, import, init_platform, resolve_path, validate};
 
+// Deprecated traits for backward compatibility
+#[allow(deprecated)]
+#[deprecated(since = "0.8.0", note = "Use v8::String::new() directly")]
+
 #[cfg(feature = "broadcast_channel")]
 #[cfg_attr(docsrs, doc(cfg(feature = "broadcast_channel")))]
-pub use ext::broadcast_channel::BroadcastChannelWrapper;
+pub use ext::broadcast_channel::{
+    BroadcastChannelWrapper, IsolatedBroadcastChannel, IsolatedBroadcastChannelWrapper,
+};
 
 #[cfg(feature = "web")]
 #[cfg_attr(docsrs, doc(cfg(feature = "web")))]

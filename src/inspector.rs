@@ -12,7 +12,7 @@ use deno_core::futures::channel::mpsc::{unbounded, UnboundedReceiver, UnboundedS
 use deno_core::futures::StreamExt;
 use deno_core::serde_json;
 use deno_core::{
-    InspectorMsg, InspectorSessionKind, InspectorSessionOptions,
+    InspectorMsg, InspectorSessionChannels, InspectorSessionKind,
     InspectorSessionProxy, JsRuntimeInspector,
 };
 use fastwebsockets::{upgrade, Frame, OpCode, Payload};
@@ -148,15 +148,12 @@ impl InspectorServer {
     pub fn register_inspector(
         &self,
         module_url: String,
-        inspector: &Rc<RefCell<JsRuntimeInspector>>,
+        inspector: &Rc<JsRuntimeInspector>,
         wait_for_session: bool,
     ) {
-        let new_session_tx = {
-            let inspector = inspector.borrow();
-            inspector.get_session_sender().clone()
-        };
+        let new_session_tx = inspector.get_session_sender();
 
-        let deregister_rx = inspector.borrow_mut().add_deregister_handler();
+        let deregister_rx = inspector.add_deregister_handler();
 
         let info = InspectorInfo::new(self.host, &new_session_tx, deregister_rx, module_url);
         let uuid = info.uuid;
@@ -172,7 +169,7 @@ impl InspectorServer {
         if wait_for_session {
             // Wait for debugger to connect (but don't break yet - that happens later)
             eprintln!("Waiting for debugger to connect...");
-            inspector.borrow_mut().wait_for_session();
+            inspector.wait_for_session();
             eprintln!("Debugger connected!");
         }
     }
@@ -182,8 +179,8 @@ impl InspectorServer {
 /// Call this after setup code (like prep.js) has run, but before user code.
 /// This is the --inspect-brk behavior - waits for debugger if not connected,
 /// then breaks on the next JavaScript statement.
-pub fn wait_for_session_and_break(inspector: &Rc<RefCell<JsRuntimeInspector>>) {
-    inspector.borrow_mut().wait_for_session_and_break_on_next_statement();
+pub fn wait_for_session_and_break(inspector: &Rc<JsRuntimeInspector>) {
+    inspector.wait_for_session_and_break_on_next_statement();
 }
 
 impl Drop for InspectorServer {
@@ -410,11 +407,11 @@ async fn pump_websocket_messages(
     let (outbound_tx, mut outbound_rx) = unbounded::<InspectorMsg>();
 
     let proxy = InspectorSessionProxy {
-        tx: outbound_tx,
-        rx: inbound_rx,
-        options: InspectorSessionOptions {
-            kind: InspectorSessionKind::Blocking,
+        channels: InspectorSessionChannels::Regular {
+            tx: outbound_tx,
+            rx: inbound_rx,
         },
+        kind: InspectorSessionKind::Blocking,
     };
 
     // Send the proxy to the inspector

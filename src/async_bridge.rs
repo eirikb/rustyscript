@@ -64,6 +64,14 @@ impl AsyncBridge {
         Ok(Self::with_tokio_runtime(timeout, tokio))
     }
 
+    /// Runs `f` in the context of the tokio runtime. V8 schedules its delayed tasks on the runtime
+    /// that is current when the isolate is created, and aborts the process if there was none.
+    pub fn enter<T>(&self, f: impl FnOnce() -> T) -> T {
+        let handle = self.tokio.handle();
+        let _guard = handle.enter();
+        f()
+    }
+
     /// Creates a new instance with the provided options and a pre-configured tokio runtime.
     pub fn with_tokio_runtime(
         timeout: std::time::Duration,

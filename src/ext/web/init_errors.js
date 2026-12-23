@@ -1,8 +1,8 @@
 // Copyright 2018-2024 the Deno authors. All rights reserved. MIT license.
 
-import * as event from 'ext:deno_web/02_event.js';
-import { DOMException } from "ext:deno_web/01_dom_exception.js";
-import { DedicatedWorkerGlobalScope } from 'ext:deno_web/04_global_interfaces.js';
+const event = core.loadExtScript("ext:deno_web/02_event.js");
+const { DOMException } = core.loadExtScript("ext:deno_web/01_dom_exception.js");
+const { DedicatedWorkerGlobalScope } = core.loadExtScript("ext:deno_web/04_global_interfaces.js");
 import { core, primordials, internals } from "ext:core/mod.js";
 import { op_set_format_exception_callback } from "ext:core/ops";
 
@@ -14,12 +14,12 @@ const {
 	ObjectPrototypeIsPrototypeOf,
 } = primordials;
 
-import {
+const {
 	getDefaultInspectOptions,
 	getStderrNoColor,
 	inspectArgs,
 	quoteString,
-} from "ext:deno_console/01_console.js";
+} = core.loadExtScript("ext:deno_web/01_console.js");
 
 class NotFound extends Error {
 	constructor(msg) {
@@ -197,54 +197,24 @@ class NotADirectory extends Error {
 }
 core.registerErrorClass("NotADirectory", NotADirectory);
 
-core.registerErrorBuilder(
-	"DOMExceptionOperationError",
-	function DOMExceptionOperationError(msg) {
-		return new DOMException(msg, "OperationError");
-	},
-);
-
-core.registerErrorBuilder(
-	"DOMExceptionQuotaExceededError",
-	function DOMExceptionQuotaExceededError(msg) {
-		return new DOMException(msg, "QuotaExceededError");
-	},
-);
-
-core.registerErrorBuilder(
-	"DOMExceptionNotSupportedError",
-	function DOMExceptionNotSupportedError(msg) {
-		return new DOMException(msg, "NotSupported");
-	},
-);
-
-core.registerErrorBuilder(
-	"DOMExceptionNetworkError",
-	function DOMExceptionNetworkError(msg) {
-		return new DOMException(msg, "NetworkError");
-	},
-);
-
-core.registerErrorBuilder(
-	"DOMExceptionAbortError",
-	function DOMExceptionAbortError(msg) {
-		return new DOMException(msg, "AbortError");
-	},
-);
-
-core.registerErrorBuilder(
-	"DOMExceptionInvalidCharacterError",
-	function DOMExceptionInvalidCharacterError(msg) {
-		return new DOMException(msg, "InvalidCharacterError");
-	},
-);
-
-core.registerErrorBuilder(
-	"DOMExceptionDataError",
-	function DOMExceptionDataError(msg) {
-		return new DOMException(msg, "DataError");
-	},
-);
+// What Deno's Rust code throws as a DOMException. One that is missing here reaches the script as
+// `undefined`; tests/our_features.rs holds the list against Deno's source.
+for (const name of [
+	"AbortError",
+	"DataError",
+	"IndexSizeError",
+	"InvalidAccessError",
+	"InvalidCharacterError",
+	"InvalidStateError",
+	"NetworkError",
+	"NotSupportedError",
+	"OperationError",
+	"QuotaExceededError",
+	"SyntaxError",
+	"TypeMismatchError",
+]) {
+	core.registerErrorBuilder(`DOMException${name}`, (msg) => new DOMException(msg, name));
+}
 
 // Notification that the core received an unhandled promise rejection that is about to
 // terminate the runtime. If we can handle it, attempt to do so.

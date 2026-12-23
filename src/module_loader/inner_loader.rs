@@ -23,7 +23,7 @@ use deno_error::JsErrorBox;
 use crate::{
     module_loader::{ClonableSource, ModuleCacheProvider},
     traits::ToModuleSpecifier,
-    transpiler::{transpile_with_options, transpile_extension_with_options, ExtensionTranspilation, TranspileOptions},
+    transpiler::{transpile_with_options, transpile_extension, ExtensionTranspilation, TranspileOptions},
     Error,
 };
 
@@ -164,7 +164,9 @@ impl InnerRustyLoader {
             .to_module_specifier(&self.cwd)
             .map_err(|e| JsErrorBox::from_err(std::io::Error::other(e)))?;
         let code = code.as_str();
-        transpile_extension_with_options(&specifier, code, &self.transpile_options)
+        // Never with the source map inside: Deno wraps these scripts, and a comment at the end of one
+        // swallows the wrapper's last line
+        transpile_extension(&specifier, code)
     }
 
     pub fn resolve(
@@ -278,12 +280,12 @@ impl InnerRustyLoader {
     pub fn load(
         inner: Rc<RefCell<Self>>,
         module_specifier: &ModuleSpecifier,
-        maybe_referrer: Option<&ModuleSpecifier>,
-        is_dyn_import: bool,
-        requested_module_type: deno_core::RequestedModuleType,
+        maybe_referrer: Option<&deno_core::ModuleLoadReferrer>,
+        options: deno_core::ModuleLoadOptions,
     ) -> deno_core::ModuleLoadResponse {
         let module_specifier = module_specifier.clone();
-        let maybe_referrer = maybe_referrer.cloned();
+        let maybe_referrer_url = maybe_referrer.map(|r| r.specifier.clone());
+        let is_dyn_import = options.is_dynamic_import;
 
         // Check if the module is in the cache first
         if let Some(cache) = &inner.borrow().cache_provider {
@@ -296,9 +298,8 @@ impl InnerRustyLoader {
         let provider_result = inner.borrow_mut().import_provider.as_mut().and_then(|p| {
             p.import(
                 &module_specifier,
-                maybe_referrer.as_ref(),
+                maybe_referrer_url.as_ref(),
                 is_dyn_import,
-                requested_module_type,
             )
         });
         if let Some(result) = provider_result {
@@ -478,10 +479,14 @@ impl InnerRustyLoader {
 
     #[cfg(feature = "url_import")]
     async fn load_remote(
-        _: Rc<RefCell<Self>>,
+        inner: Rc<RefCell<Self>>,
         module_specifier: ModuleSpecifier,
     ) -> Result<String, ModuleLoaderError> {
-        let response = reqwest::get(module_specifier)
+        let client = inner.borrow().import_provider.as_ref().and_then(|p| p.http_client());
+        let response = client
+            .unwrap_or_else(|| Ok(reqwest::Client::new()))?
+            .get(module_specifier)
+            .send()
             .await
             .map_err(|e| ModuleLoaderError::generic(e.to_string()))?;
         let response = response

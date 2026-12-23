@@ -25,20 +25,23 @@ const getterOnly = (getter) => {
 const applyToGlobal = (properties) => Object.defineProperties(globalThis, properties);
 const applyToDeno = (properties) => Object.defineProperties(globalThis.Deno, properties);
 
+// Taken now: the host may hide Deno.core from scripts later
+const ops = Deno.core.ops;
+
 // Populate the global object
 globalThis.rustyscript = {
-    'register_entrypoint': (f) => Deno.core.ops.op_register_entrypoint(f),
+    'register_entrypoint': (f) => ops.op_register_entrypoint(f),
     'bail': (msg) => { throw new Error(msg) },
     
     'functions': new Proxy({}, {
         get: function(_target, name) {
-            return (...args) => Deno.core.ops.call_registered_function(name, args);
+            return (...args) => ops.call_registered_function(name, args);
         }
     }),
 
     'async_functions': new Proxy({}, {
         get: function(_target, name) {
-            return (...args) => Deno.core.ops.call_registered_function_async(name, args);
+            return (...args) => ops.call_registered_function_async(name, args);
         }
     })
 };

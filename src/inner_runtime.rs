@@ -19,10 +19,28 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     ext,
     module_loader::{LoaderOptions, RustyLoader},
-    traits::{ToDefinedValue, ToModuleSpecifier, ToV8String},
+    traits::{ToDefinedValue, ToModuleSpecifier},
     transpiler::{transpile, TranspileOptions},
     utilities, Error, ExtensionOptions, Module, ModuleHandle,
 };
+
+/// The arguments as V8 values, straight from Rust: no detour through a script's source
+fn decode_args<'s>(
+    args: &impl serde::ser::Serialize,
+    scope: &mut v8::PinScope<'s, '_>,
+) -> Result<Vec<v8::Local<'s, v8::Value>>, Error> {
+    let args = deno_core::serde_v8::to_v8(scope, args)?;
+    match v8::Local::<v8::Array>::try_from(args) {
+        Ok(args) => (0..args.length())
+            .map(|i| {
+                args.get_index(scope, i)
+                    .ok_or_else(|| Error::Runtime(format!("Invalid argument at index {i}")))
+            })
+            .collect(),
+        Err(_) if args.is_undefined() || args.is_null() => Ok(vec![]),
+        Err(_) => Ok(vec![args]),
+    }
+}
 
 /// Wrapper trait to make the `InnerRuntime` generic over the runtime types
 pub trait RuntimeTrait {
@@ -82,36 +100,47 @@ impl<F> RsAsyncFunction for F where
 {
 }
 
-/// Decodes a set of arguments into a vector of v8 values
-/// This is used to pass arguments to a javascript function
-/// And is faster and more flexible than using `json_args!`
-fn decode_args<'a>(
+/// Decodes a set of arguments into a vector of v8 global values
+/// This is used for testing argument serialization/deserialization
+#[cfg(test)]
+fn decode_args_to_globals(
     args: &impl serde::ser::Serialize,
-    scope: &mut v8::HandleScope<'a>,
-) -> Result<Vec<v8::Local<'a, v8::Value>>, Error> {
-    let args = deno_core::serde_v8::to_v8(scope, args)?;
-    match v8::Local::<v8::Array>::try_from(args) {
-        Ok(args) => {
-            let len = args.length();
-            let mut result = Vec::with_capacity(len as usize);
-            for i in 0..len {
-                let index = v8::Integer::new(
-                    scope,
-                    i.try_into().map_err(|_| {
-                        Error::Runtime(format!(
-                            "Could not decode {len} arguments - use `big_json_args`"
-                        ))
-                    })?,
-                );
-                let arg = args
-                    .get(scope, index.into())
-                    .ok_or_else(|| Error::Runtime(format!("Invalid argument at index {i}")))?;
-                result.push(arg);
+    runtime: &mut JsRuntime,
+) -> Result<Vec<v8::Global<v8::Value>>, Error> {
+    // Serialize to JSON string, then parse in v8
+    let json = deno_core::serde_json::to_string(args)?;
+
+    // Use execute_script to parse the JSON and get the result
+    let script = format!(
+        "JSON.parse('{}')",
+        json.replace('\\', "\\\\").replace('\'', "\\'")
+    );
+    let args = runtime.execute_script("<decode_args>", script)?;
+
+    let context = runtime.main_context();
+    let isolate = runtime.v8_isolate();
+    let pinned = std::pin::pin!(v8::HandleScope::new(isolate));
+    let mut scope = pinned.init();
+    let context_local = v8::Local::new(&scope, context);
+    let context_scope = v8::ContextScope::new(&mut scope, context_local);
+    let args_local = v8::Local::new(&context_scope, &args);
+
+    // Check if it's an array
+    if let Ok(arr) = v8::Local::<v8::Array>::try_from(args_local) {
+        let len = arr.length();
+        let mut result = Vec::with_capacity(len as usize);
+        for i in 0..len {
+            let index = v8::Integer::new(&context_scope, i as i32);
+            if let Some(arg) = arr.get(&context_scope, index.into()) {
+                let isolate: &v8::Isolate = &context_scope;
+                result.push(v8::Global::new(isolate, arg));
             }
-            Ok(result)
         }
-        Err(_) if args.is_undefined() || args.is_null() => Ok(vec![]),
-        Err(_) => Ok(vec![args]),
+        Ok(result)
+    } else if args_local.is_undefined() || args_local.is_null() {
+        Ok(vec![])
+    } else {
+        Ok(vec![args])
     }
 }
 
@@ -519,17 +548,21 @@ impl<RT: RuntimeTrait> InnerRuntime<RT> {
     /// # Returns
     /// A `Result` containing the non-null value extracted or an error (`Error`)
     pub fn get_global_value(&mut self, name: &str) -> Result<v8::Global<v8::Value>, Error> {
-        let context = self.deno_runtime().main_context();
-        let mut scope = self.deno_runtime().handle_scope();
-        let global = context.open(&mut scope).global(&mut scope);
+        // Use execute_script to get the global value - this avoids scope lifetime issues
+        let result = self
+            .deno_runtime()
+            .execute_script("<get_global_value>", name.to_string())?;
 
-        let key = name.to_v8_string(&mut scope)?;
-        let value = global.get(&mut scope, key.into());
-
-        match value.if_defined() {
-            Some(v) => Ok(v8::Global::<v8::Value>::new(&mut scope, v)),
-            _ => Err(Error::ValueNotFound(name.to_string())),
+        // Check if the value is undefined
+        let isolate = self.deno_runtime().v8_isolate();
+        let pinned = std::pin::pin!(v8::HandleScope::new(isolate));
+        let scope = pinned.init();
+        let local = v8::Local::new(&scope, &result);
+        if local.is_undefined() {
+            return Err(Error::ValueNotFound(name.to_string()));
         }
+
+        Ok(result)
     }
 
     /// Attempt to get a value out of a module context
@@ -548,15 +581,29 @@ impl<RT: RuntimeTrait> InnerRuntime<RT> {
         let module_namespace = self
             .deno_runtime()
             .get_module_namespace(module_context.id())?;
-        let mut scope = self.deno_runtime().handle_scope();
-        let module_namespace = module_namespace.open(&mut scope);
-        assert!(module_namespace.is_module_namespace_object());
 
-        let key = name.to_v8_string(&mut scope)?;
-        let value = module_namespace.get(&mut scope, key.into());
+        let context = self.deno_runtime().main_context();
+        let isolate = self.deno_runtime().v8_isolate();
+
+        // Use std::pin::pin! pattern for proper scope management
+        let pinned = std::pin::pin!(v8::HandleScope::new(isolate));
+        let mut scope = pinned.init();
+        let context_local = v8::Local::new(&scope, context);
+        let context_scope = v8::ContextScope::new(&mut scope, context_local);
+
+        let module_namespace_local = v8::Local::new(&context_scope, module_namespace);
+        assert!(module_namespace_local.is_module_namespace_object());
+
+        // Create key string directly using context_scope
+        let key = v8::String::new(&context_scope, name)
+            .ok_or_else(|| Error::V8Encoding(name.to_string()))?;
+        let value = module_namespace_local.get(&context_scope, key.into());
 
         match value.if_defined() {
-            Some(v) => Ok(v8::Global::<v8::Value>::new(&mut scope, v)),
+            Some(v) => {
+                let isolate: &v8::Isolate = &context_scope;
+                Ok(v8::Global::<v8::Value>::new(isolate, v))
+            }
             _ => Err(Error::ValueNotFound(name.to_string())),
         }
     }
@@ -577,9 +624,15 @@ impl<RT: RuntimeTrait> InnerRuntime<RT> {
     where
         T: DeserializeOwned,
     {
-        let mut scope = self.deno_runtime().handle_scope();
-        let result = v8::Local::<v8::Value>::new(&mut scope, value);
-        Ok(from_v8(&mut scope, result)?)
+        let context = self.deno_runtime().main_context();
+        let isolate = self.deno_runtime().v8_isolate();
+
+        let pinned = std::pin::pin!(v8::HandleScope::new(isolate));
+        let mut scope = pinned.init();
+        let context_local = v8::Local::new(&scope, context);
+        let mut context_scope = v8::ContextScope::new(&mut scope, context_local);
+        let result = v8::Local::<v8::Value>::new(&context_scope, value);
+        Ok(from_v8(&mut context_scope, result)?)
     }
 
     pub fn get_value_ref(
@@ -619,14 +672,18 @@ impl<RT: RuntimeTrait> InnerRuntime<RT> {
         let value = self.get_value_ref(module_context, name)?;
 
         // Convert it into a function
-        let mut scope = self.deno_runtime().handle_scope();
-        let local_value = v8::Local::<v8::Value>::new(&mut scope, value);
+        let isolate = self.deno_runtime().v8_isolate();
+
+        let pinned = std::pin::pin!(v8::HandleScope::new(isolate));
+        let scope = pinned.init();
+        let local_value = v8::Local::<v8::Value>::new(&scope, value);
         let f: v8::Local<v8::Function> = local_value
             .try_into()
             .or::<Error>(Err(Error::ValueNotCallable(name.to_string())))?;
 
         // Return it as a global
-        Ok(v8::Global::<v8::Function>::new(&mut scope, f))
+        let isolate: &v8::Isolate = &scope;
+        Ok(v8::Global::<v8::Function>::new(isolate, f))
     }
 
     pub fn call_function_by_ref(
@@ -635,68 +692,42 @@ impl<RT: RuntimeTrait> InnerRuntime<RT> {
         function: &v8::Global<v8::Function>,
         args: &impl serde::ser::Serialize,
     ) -> Result<v8::Global<v8::Value>, Error> {
-        // Namespace, if provided
-        let module_namespace = if let Some(module_context) = module_context {
-            Some(
-                self.deno_runtime()
-                    .get_module_namespace(module_context.id())?,
-            )
-        } else {
-            None
+        let receiver = match module_context {
+            Some(module) => Some(self.deno_runtime().get_module_namespace(module.id())?),
+            None => None,
         };
 
-        let mut scope = self.deno_runtime().handle_scope();
-        let mut scope = v8::TryCatch::new(&mut scope);
+        deno_core::scope!(scope, self.deno_runtime());
+        v8::tc_scope!(let scope, scope);
 
-        // Get the namespace
-        // Module-level if supplied, none otherwise
-        let namespace: v8::Local<v8::Value> = if let Some(namespace) = module_namespace {
-            v8::Local::<v8::Object>::new(&mut scope, namespace).into()
-        } else {
-            // Create a new object to use as the namespace if none is provided
-            //let obj: v8::Local<v8::Value> = v8::Object::new(&mut scope).into();
-            let obj: v8::Local<v8::Value> = v8::undefined(&mut scope).into();
-            obj
+        let receiver: v8::Local<v8::Value> = match receiver {
+            Some(namespace) => v8::Local::new(scope, namespace).into(),
+            None => v8::undefined(scope).into(),
         };
+        let args = decode_args(args, scope)?;
+        let function = v8::Local::new(scope, function);
 
-        let function_instance = function.open(&mut scope);
-
-        // Prep arguments
-        let args = decode_args(args, &mut scope)?;
-
-        // Call the function
-        let result = function_instance.call(&mut scope, namespace, &args);
-        match result {
-            Some(value) => {
-                let value = v8::Global::new(&mut scope, value);
-                Ok(value)
-            }
-            None if scope.has_caught() => {
-                let e = scope
-                    .message()
-                    .ok_or_else(|| Error::Runtime("Unknown error".to_string()))?;
-
-                let filename = e.get_script_resource_name(&mut scope);
-                let linenumber = e.get_line_number(&mut scope).unwrap_or_default();
-                let filename = if let Some(v) = filename {
-                    let filename = v.to_rust_string_lossy(&mut scope);
-                    format!("{filename}:{linenumber}: ")
-                } else if let Some(module_context) = module_context {
-                    let filename = module_context.module().filename().to_string_lossy();
-                    format!("{filename}:{linenumber}: ")
-                } else {
-                    String::new()
-                };
-
-                let msg = e.get(&mut scope).to_rust_string_lossy(&mut scope);
-
-                let s = format!("{filename}{msg}");
-                Err(Error::Runtime(s))
-            }
-            None => Err(Error::Runtime(
-                "Unknown error during function execution".to_string(),
-            )),
+        if let Some(value) = function.call(scope, receiver, &args) {
+            return Ok(v8::Global::new(scope, value));
         }
+
+        // The error the function threw, with where it did
+        let Some(message) = scope.message() else {
+            return Err(Error::Runtime(
+                "Unknown error during function execution".to_string(),
+            ));
+        };
+        let line = message.get_line_number(scope).unwrap_or_default();
+        let file = match (message.get_script_resource_name(scope), module_context) {
+            (Some(name), _) => Some(name.to_rust_string_lossy(scope)),
+            (None, Some(module)) => Some(module.module().filename().to_string_lossy().into_owned()),
+            (None, None) => None,
+        };
+        let text = message.get(scope).to_rust_string_lossy(scope);
+        Err(Error::Runtime(match file {
+            Some(file) => format!("{file}:{line}: {text}"),
+            None => text,
+        }))
     }
 
     /// A utility function that run provided future concurrently with the event loop.
@@ -724,7 +755,6 @@ impl<RT: RuntimeTrait> InnerRuntime<RT> {
                 return Poll::Ready(t.map_err(Into::into));
             }
 
-            // Poll event loop to process pending async work
             let _ = self.deno_runtime().poll_event_loop(cx, poll_options);
 
             Poll::Pending
@@ -741,19 +771,25 @@ impl<RT: RuntimeTrait> InnerRuntime<RT> {
 
         // Try to get an entrypoint from a call to `rustyscript.register_entrypoint` first
         let state = self.deno_runtime().op_state();
-        let mut deep_state = state.try_borrow_mut()?;
-        let entrypoint = deep_state.try_take::<v8::Global<v8::Function>>();
+        // Let go of the state at once: what follows can run JS, and its ops need the state too
+        let entrypoint = state
+            .try_borrow_mut()?
+            .try_take::<v8::Global<v8::Function>>();
         if let Some(entrypoint) = entrypoint {
             return Ok(Some(entrypoint));
         }
 
         // Try to get an entrypoint from the default export next
         if let Ok(default_export) = self.get_module_export_value(module_context, "default") {
-            let mut scope = self.deno_runtime().handle_scope();
-            let default_export = v8::Local::new(&mut scope, default_export);
+            let isolate = self.deno_runtime().v8_isolate();
+
+            let pinned = std::pin::pin!(v8::HandleScope::new(isolate));
+            let scope = pinned.init();
+            let default_export = v8::Local::new(&scope, default_export);
             if default_export.is_function() {
                 if let Ok(f) = v8::Local::<v8::Function>::try_from(default_export) {
-                    return Ok(Some(v8::Global::new(&mut scope, f)));
+                    let isolate: &v8::Isolate = &scope;
+                    return Ok(Some(v8::Global::new(isolate, f)));
                 }
             }
         }
@@ -766,6 +802,16 @@ impl<RT: RuntimeTrait> InnerRuntime<RT> {
         }
 
         Ok(None)
+    }
+
+    /// The error of a module that threw, if it did.
+    ///
+    /// `mod_evaluate` resolves with `Ok` for those too, and leaves the error to the event loop.
+    /// `with_event_loop_future` drops what the event loop reports along the way (a rejection nobody
+    /// handles must not stop a script), so ask the module itself.
+    fn check_evaluated(&mut self, id: deno_core::ModuleId) -> Result<(), Error> {
+        self.deno_runtime().get_module_namespace(id)?;
+        Ok(())
     }
 
     /// Load one or more modules
@@ -790,6 +836,7 @@ impl<RT: RuntimeTrait> InnerRuntime<RT> {
         // Get additional modules first
         for side_module in side_modules {
             let module_specifier = side_module.filename().to_module_specifier(&self.cwd)?;
+            self.module_loader.whitelist_add(&module_specifier);
             let (code, sourcemap) = transpile(&module_specifier, side_module.contents())?;
 
             // Now CJS translation, for node
@@ -816,12 +863,14 @@ impl<RT: RuntimeTrait> InnerRuntime<RT> {
             let mod_load = self.deno_runtime().mod_evaluate(s_modid);
             self.with_event_loop_future(mod_load, PollEventLoopOptions::default())
                 .await?;
+            self.check_evaluated(s_modid)?;
             module_handle_stub = ModuleHandle::new(side_module, s_modid, None);
         }
 
         // Load main module
         if let Some(module) = main_module {
             let module_specifier = module.filename().to_module_specifier(&self.cwd)?;
+            self.module_loader.whitelist_add(&module_specifier);
             let (code, sourcemap) = transpile(&module_specifier, module.contents())?;
 
             // Now CJS translation, for node
@@ -849,6 +898,7 @@ impl<RT: RuntimeTrait> InnerRuntime<RT> {
             let mod_load = self.deno_runtime().mod_evaluate(module_id);
             self.with_event_loop_future(mod_load, PollEventLoopOptions::default())
                 .await?;
+            self.check_evaluated(module_id)?;
             module_handle_stub = ModuleHandle::new(module, module_id, None);
         }
 
@@ -875,6 +925,17 @@ mod test_inner_runtime {
     use super::*;
 
     /// Used for blocking functions
+    /// As Runtime::new does: V8 needs a tokio runtime to be current when it starts
+    fn new_runtime(
+        options: RuntimeOptions,
+        heap_exhausted_token: CancellationToken,
+    ) -> Result<InnerRuntime<JsRuntime>, Error> {
+        static TOKIO: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+        let tokio = TOKIO.get_or_init(|| tokio::runtime::Runtime::new().unwrap());
+        let _guard = tokio.enter();
+        InnerRuntime::new(options, heap_exhausted_token)
+    }
+
     fn run_async_task<T, F, U>(f: F) -> T
     where
         U: std::future::Future<Output = Result<T, Error>>,
@@ -904,45 +965,49 @@ mod test_inner_runtime {
     #[test]
     fn test_decode_args() {
         let mut runtime =
-            InnerRuntime::<JsRuntime>::new(RuntimeOptions::default(), CancellationToken::new())
+            new_runtime(RuntimeOptions::default(), CancellationToken::new())
                 .expect("Could not load runtime");
-        let mut scope = runtime.deno_runtime.handle_scope();
 
         // empty
-        let args = decode_args(&json_args!(), &mut scope).expect("Could not decode args");
+        let args = decode_args_to_globals(&json_args!(), &mut runtime.deno_runtime)
+            .expect("Could not decode args");
         assert_eq!(args.len(), 0);
 
         // single
-        let args = decode_args(&json_args!(2), &mut scope).expect("Could not decode args");
+        let args = decode_args_to_globals(&json_args!(2), &mut runtime.deno_runtime)
+            .expect("Could not decode args");
         assert_eq!(args.len(), 1);
 
         // single raw
-        let args = decode_args(&2, &mut scope).expect("Could not decode args");
+        let args =
+            decode_args_to_globals(&2, &mut runtime.deno_runtime).expect("Could not decode args");
         assert_eq!(args.len(), 1);
 
         // multiple heterogeneous
-        let args = decode_args(&json_args!(2, "test"), &mut scope).expect("Could not decode args");
+        let args = decode_args_to_globals(&json_args!(2, "test"), &mut runtime.deno_runtime)
+            .expect("Could not decode args");
         assert_eq!(args.len(), 2);
 
         // multiple homogeneous
-        let args = decode_args(&json_args!(2, 3), &mut scope).expect("Could not decode args");
+        let args = decode_args_to_globals(&json_args!(2, 3), &mut runtime.deno_runtime)
+            .expect("Could not decode args");
         assert_eq!(args.len(), 2);
 
         // 16 args
-        let args = decode_args(
+        let args = decode_args_to_globals(
             &(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15),
-            &mut scope,
+            &mut runtime.deno_runtime,
         )
         .expect("Could not decode args");
         assert_eq!(args.len(), 16);
 
         // 32 args
-        let args = decode_args(
+        let args = decode_args_to_globals(
             &big_json_args!(
                 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,
                 10, 11, 12, 13, 14, 15
             ),
-            &mut scope,
+            &mut runtime.deno_runtime,
         )
         .expect("Could not decode args");
         assert_eq!(args.len(), 32);
@@ -951,7 +1016,7 @@ mod test_inner_runtime {
     #[test]
     fn test_put_take() {
         let mut runtime =
-            InnerRuntime::<JsRuntime>::new(RuntimeOptions::default(), CancellationToken::new())
+            new_runtime(RuntimeOptions::default(), CancellationToken::new())
                 .expect("Could not load runtime");
 
         runtime.put(2usize).expect("Could not put value");
@@ -962,7 +1027,7 @@ mod test_inner_runtime {
     #[test]
     fn test_register_async_function() {
         let mut runtime =
-            InnerRuntime::<JsRuntime>::new(RuntimeOptions::default(), CancellationToken::new())
+            new_runtime(RuntimeOptions::default(), CancellationToken::new())
                 .expect("Could not load runtime");
         runtime
             .register_async_function(
@@ -990,7 +1055,7 @@ mod test_inner_runtime {
     #[test]
     fn test_register_function() {
         let mut runtime =
-            InnerRuntime::<JsRuntime>::new(RuntimeOptions::default(), CancellationToken::new())
+            new_runtime(RuntimeOptions::default(), CancellationToken::new())
                 .expect("Could not load runtime");
         runtime
             .register_function(
@@ -1013,7 +1078,7 @@ mod test_inner_runtime {
     #[test]
     fn test_eval() {
         let mut runtime =
-            InnerRuntime::<JsRuntime>::new(RuntimeOptions::default(), CancellationToken::new())
+            new_runtime(RuntimeOptions::default(), CancellationToken::new())
                 .expect("Could not load runtime");
 
         run_async_task(|| async move {
@@ -1043,7 +1108,7 @@ mod test_inner_runtime {
     #[test]
     fn test_base64() {
         let mut runtime =
-            InnerRuntime::<JsRuntime>::new(RuntimeOptions::default(), CancellationToken::new())
+            new_runtime(RuntimeOptions::default(), CancellationToken::new())
                 .expect("Could not load runtime");
 
         run_async_task(|| async move {
@@ -1072,7 +1137,7 @@ mod test_inner_runtime {
         );
 
         let mut runtime =
-            InnerRuntime::<JsRuntime>::new(RuntimeOptions::default(), CancellationToken::new())
+            new_runtime(RuntimeOptions::default(), CancellationToken::new())
                 .expect("Could not load runtime");
 
         let rt = &mut runtime;
@@ -1114,7 +1179,7 @@ mod test_inner_runtime {
         );
 
         let mut runtime =
-            InnerRuntime::<JsRuntime>::new(RuntimeOptions::default(), CancellationToken::new())
+            new_runtime(RuntimeOptions::default(), CancellationToken::new())
                 .expect("Could not load runtime");
 
         let rt = &mut runtime;
@@ -1154,7 +1219,7 @@ mod test_inner_runtime {
 
         run_async_task(|| async move {
             let mut runtime =
-                InnerRuntime::<JsRuntime>::new(RuntimeOptions::default(), CancellationToken::new())
+                new_runtime(RuntimeOptions::default(), CancellationToken::new())
                     .expect("Could not load runtime");
             let handle = runtime.load_modules(Some(&module), vec![]).await?;
 
@@ -1198,7 +1263,7 @@ mod test_inner_runtime {
         );
 
         let mut runtime =
-            InnerRuntime::<JsRuntime>::new(RuntimeOptions::default(), CancellationToken::new())
+            new_runtime(RuntimeOptions::default(), CancellationToken::new())
                 .expect("Could not load runtime");
 
         let rt = &mut runtime;
@@ -1227,7 +1292,7 @@ mod test_inner_runtime {
         );
 
         let mut runtime =
-            InnerRuntime::<JsRuntime>::new(RuntimeOptions::default(), CancellationToken::new())
+            new_runtime(RuntimeOptions::default(), CancellationToken::new())
                 .expect("Could not load runtime");
 
         let rt = &mut runtime;
@@ -1264,7 +1329,7 @@ mod test_inner_runtime {
         );
 
         let mut runtime =
-            InnerRuntime::<JsRuntime>::new(RuntimeOptions::default(), CancellationToken::new())
+            new_runtime(RuntimeOptions::default(), CancellationToken::new())
                 .expect("Could not load runtime");
 
         let rt = &mut runtime;
@@ -1296,7 +1361,7 @@ mod test_inner_runtime {
         );
 
         let mut runtime =
-            InnerRuntime::<JsRuntime>::new(RuntimeOptions::default(), CancellationToken::new())
+            new_runtime(RuntimeOptions::default(), CancellationToken::new())
                 .expect("Could not load runtime");
 
         let rt = &mut runtime;
@@ -1323,7 +1388,7 @@ mod test_inner_runtime {
         );
 
         let mut runtime =
-            InnerRuntime::<JsRuntime>::new(RuntimeOptions::default(), CancellationToken::new())
+            new_runtime(RuntimeOptions::default(), CancellationToken::new())
                 .expect("Could not load runtime");
 
         let rt = &mut runtime;
@@ -1348,7 +1413,7 @@ mod test_inner_runtime {
         );
 
         let mut runtime =
-            InnerRuntime::<JsRuntime>::new(RuntimeOptions::default(), CancellationToken::new())
+            new_runtime(RuntimeOptions::default(), CancellationToken::new())
                 .expect("Could not load runtime");
 
         let rt = &mut runtime;
@@ -1367,9 +1432,8 @@ mod test_inner_runtime {
             .decode_value(structure)
             .expect("Could not deserialize");
 
-        let function = structure
-            .func
-            .as_global(&mut runtime.deno_runtime().handle_scope());
+        let isolate = runtime.deno_runtime().v8_isolate();
+        let function = structure.func.as_global(isolate);
 
         run_async_task(|| async move {
             let value = runtime
@@ -1396,7 +1460,7 @@ mod test_inner_runtime {
         );
 
         let mut runtime =
-            InnerRuntime::<JsRuntime>::new(RuntimeOptions::default(), CancellationToken::new())
+            new_runtime(RuntimeOptions::default(), CancellationToken::new())
                 .expect("Could not load runtime");
 
         let rt = &mut runtime;
@@ -1408,7 +1472,7 @@ mod test_inner_runtime {
         assert!(result);
 
         let mut runtime =
-            InnerRuntime::<JsRuntime>::new(RuntimeOptions::default(), CancellationToken::new())
+            new_runtime(RuntimeOptions::default(), CancellationToken::new())
                 .expect("Could not load runtime");
 
         let rt = &mut runtime;
@@ -1429,7 +1493,7 @@ mod test_inner_runtime {
         );
 
         let mut runtime =
-            InnerRuntime::<JsRuntime>::new(RuntimeOptions::default(), CancellationToken::new())
+            new_runtime(RuntimeOptions::default(), CancellationToken::new())
                 .expect("Could not load runtime");
 
         let rt = &mut runtime;
@@ -1466,7 +1530,7 @@ mod test_inner_runtime {
         );
 
         let mut runtime =
-            InnerRuntime::<JsRuntime>::new(RuntimeOptions::default(), CancellationToken::new())
+            new_runtime(RuntimeOptions::default(), CancellationToken::new())
                 .expect("Could not load runtime");
 
         let rt = &mut runtime;
